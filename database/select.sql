@@ -1,4 +1,3 @@
--- 15 запросов для работы с базой данных
 -- 1. активные объявления с продавцом, брендом и состоянием вещи
 SELECT i.item_id, i.title, b.name AS бренд, i.size, i.price, c.name AS состояние_вещи, s.seller_name
 FROM items i
