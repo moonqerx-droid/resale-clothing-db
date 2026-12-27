@@ -21,17 +21,27 @@ LEFT JOIN items i ON i.category_id = c.category_id
 GROUP BY c.category_id, c.name
 ORDER BY количество_вещей DESC, c.name;
 
--- 4. история изменения цены каждой вещи
-SELECT i.title, ph.old_price, ph.new_price, ph.changed_at
+-- 4. Изменения цен по вещам и время с предыдущего изменения.
+SELECT i.item_id, i.title, ph.changed_at, ph.old_price, ph.new_price,
+       ph.new_price - ph.old_price AS изменение_цены,
+       ph.changed_at - LAG(ph.changed_at) OVER (
+           PARTITION BY ph.item_id
+           ORDER BY ph.changed_at, ph.price_history_id
+       ) AS время_с_прошлого_изменения
 FROM price_history ph
 JOIN items i ON i.item_id = ph.item_id
-ORDER BY ph.changed_at DESC;
+ORDER BY i.item_id, ph.changed_at, ph.price_history_id;
 
--- 5. заказы с именами покупателей
-SELECT o.order_id, b.full_name AS покупатель, o.order_date, o.total_amount, o.status
+-- 5. Заказы покупателей с порядковым номером заказа у каждого покупателя.
+SELECT b.buyer_id, b.full_name AS покупатель, o.order_id, o.order_date,
+       o.total_amount, o.status,
+       ROW_NUMBER() OVER (
+           PARTITION BY b.buyer_id
+           ORDER BY o.order_date, o.order_id
+       ) AS номер_заказа_клиента
 FROM orders o
 JOIN buyers b ON b.buyer_id = o.buyer_id
-ORDER BY o.order_date DESC;
+ORDER BY b.buyer_id, номер_заказа_клиента;
 
 -- 6. состав каждого заказа
 SELECT o.order_id, i.title, oi.sale_price, s.seller_name
@@ -41,10 +51,20 @@ JOIN items i ON i.item_id = oi.item_id
 JOIN sellers s ON s.seller_id = i.seller_id
 ORDER BY o.order_id, i.title;
 
--- 7. сумма покупок каждого покупателя
-SELECT b.buyer_id, b.full_name, COUNT(o.order_id) AS количество_заказов, COALESCE(SUM(o.total_amount), 0) AS сумма_покупок
+-- 7. Заказы с оплатой и сумма покупок за вычетом возвращённых позиций
+SELECT b.buyer_id, b.full_name,
+       COUNT(DISTINCT o.order_id) AS количество_заказов,
+       COALESCE(SUM(oi.sale_price), 0) AS сумма_покупок
 FROM buyers b
 LEFT JOIN orders o ON o.buyer_id = b.buyer_id
+    AND o.status IN ('оплачен', 'отправлен', 'завершён')
+LEFT JOIN order_items oi ON oi.order_id = o.order_id
+    AND NOT EXISTS (
+        SELECT 1
+        FROM return_items ri
+        JOIN returns r ON r.return_id = ri.return_id
+        WHERE ri.order_item_id = oi.order_item_id AND r.status = 'возвращён'
+    )
 GROUP BY b.buyer_id, b.full_name
 ORDER BY сумма_покупок DESC;
 
@@ -57,7 +77,7 @@ HAVING AVG(r.rating) > (SELECT AVG(rating) FROM reviews)
 ORDER BY средняя_оценка DESC;
 
 -- 9. отзывы с покупателем, продавцом и заказом
-SELECT r.review_id, buyer.full_name AS покупатель, seller.seller_name AS продавец, r.rating, r.comment, r.created_at
+SELECT r.review_id, o.order_id, buyer.full_name AS покупатель, seller.seller_name AS продавец, r.rating, r.comment, r.created_at
 FROM reviews r
 JOIN buyers buyer ON buyer.buyer_id = r.buyer_id
 JOIN sellers seller ON seller.seller_id = r.seller_id
@@ -80,11 +100,16 @@ JOIN order_items oi ON oi.order_item_id = ri.order_item_id
 JOIN items i ON i.item_id = oi.item_id
 ORDER BY r.return_date DESC;
 
--- 12. вещи без бренда
-SELECT item_id, title, size, price
-FROM items
-WHERE brand_id IS NULL
-ORDER BY price;
+-- 12. Вещи без бренда с категорией, продавцом и количеством фотографий.
+SELECT i.item_id, i.title, c.name AS категория, s.seller_name,
+       i.size, i.price, COUNT(p.photo_id) AS количество_фото
+FROM items i
+JOIN categories c ON c.category_id = i.category_id
+JOIN sellers s ON s.seller_id = i.seller_id
+LEFT JOIN item_photos p ON p.item_id = i.item_id
+WHERE i.brand_id IS NULL
+GROUP BY i.item_id, i.title, c.name, s.seller_name, i.size, i.price
+ORDER BY i.price, i.item_id;
 
 -- 13. вещи, цена которых ниже средней цены объявлений
 SELECT item_id, title, price
@@ -92,15 +117,25 @@ FROM items
 WHERE price < (SELECT AVG(price) FROM items)
 ORDER BY price;
 
--- 14. товары, по которым оформляли возврат
-SELECT DISTINCT i.item_id, i.title, r.status AS return_status
-FROM items i
-JOIN order_items oi ON oi.item_id = i.item_id
-JOIN return_items ri ON ri.order_item_id = oi.order_item_id
-JOIN returns r ON r.return_id = ri.return_id
-ORDER BY i.title;
+-- 14. Вещи с возвратами, число заявок и статус последней заявки по каждой вещи.
+WITH заявки AS (
+    SELECT i.item_id, i.title, r.status,
+           COUNT(*) OVER (PARTITION BY i.item_id) AS число_заявок,
+           ROW_NUMBER() OVER (
+               PARTITION BY i.item_id
+               ORDER BY r.return_date DESC, r.return_id DESC
+           ) AS номер
+    FROM items i
+    JOIN order_items oi ON oi.item_id = i.item_id
+    JOIN return_items ri ON ri.order_item_id = oi.order_item_id
+    JOIN returns r ON r.return_id = ri.return_id
+)
+SELECT item_id, title, число_заявок, status AS последний_статус
+FROM заявки
+WHERE номер = 1
+ORDER BY число_заявок DESC, item_id;
 
--- 15. продавцы и количество проданных ими вещей
+-- 15. Количество и сумма продаж по продавцам за вычетом возвращённых вещей.
 SELECT s.seller_id, s.seller_name, COUNT(o.order_id) AS количество_продаж,
        COALESCE(SUM(CASE WHEN o.order_id IS NOT NULL THEN oi.sale_price ELSE 0 END), 0) AS сумма_продаж
 FROM sellers s
@@ -110,8 +145,9 @@ LEFT JOIN orders o ON o.order_id = oi.order_id
     AND o.status IN ('оплачен', 'отправлен', 'завершён')
     AND NOT EXISTS (
         SELECT 1
-        FROM returns r
-        WHERE r.order_id = o.order_id AND r.status = 'возвращён'
+        FROM return_items ri
+        JOIN returns r ON r.return_id = ri.return_id
+        WHERE ri.order_item_id = oi.order_item_id AND r.status = 'возвращён'
     )
 GROUP BY s.seller_id, s.seller_name
 ORDER BY количество_продаж DESC, сумма_продаж DESC;
